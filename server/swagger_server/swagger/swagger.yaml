@@ -126,8 +126,6 @@ components:
           example: stereo
           enum:
           - stereo
-          - mono
-          - panoramic
         fps:
           type: integer
           example: 60
@@ -230,8 +228,6 @@ components:
           example: stereo
           enum:
           - stereo
-          - mono
-          - panoramic
         fps:
           type: integer
           example: 60

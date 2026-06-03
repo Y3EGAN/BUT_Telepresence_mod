@@ -41,7 +41,7 @@ def cfg_dict_from_state(s: dict) -> dict:
         "bitrate": int(s["bitrate"]),
         "horizontalResolution": int(s["resolution"]["width"]),
         "verticalResolution": int(s["resolution"]["height"]),
-        "videoMode": s["video_mode"],  # "mono"/"stereo"/"panoramic"
+        "videoMode": "stereo",
         "fps": int(s["fps"]),
     }
 
@@ -126,6 +126,7 @@ def api_v1_stream_start_post(body):
             return {"error": "Stream is already running. Use /update to reconfigure or /stop first."}
 
         stream_state = connexion.request.get_json()
+        stream_state["video_mode"] = "stereo"
         RequiredStreamConfiguration.from_dict(stream_state)
 
         streaming_thread = threading.Thread(target=run_streaming_process, daemon=True)
@@ -189,6 +190,7 @@ def api_v1_stream_update_put(body):
         return "Missing body!"
 
     new_config = connexion.request.get_json()
+    new_config["video_mode"] = "stereo"
 
     # Validate the new config before applying it
     try:

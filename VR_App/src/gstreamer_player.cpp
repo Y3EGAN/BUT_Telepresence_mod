@@ -460,12 +460,14 @@ void
 GstreamerPlayer::configurePipelines(BS::thread_pool<BS::tp::none> &threadPool,
                                     const StreamingConfig &config) {
     GError *error = nullptr;
+    StreamingConfig stereoConfig = config;
+    stereoConfig.videoMode = VideoMode::Stereo;
 
     LOG_INFO("(Re)configuring GStreamer pipelines");
 
     // Track configured stream rate as the rolling-average window so the GUI
     // overlay shows ~1 s of history regardless of the chosen FPS.
-    windowFrames_.store(config.fps > 0 ? config.fps : 60);
+    windowFrames_.store(stereoConfig.fps > 0 ? stereoConfig.fps : 60);
 
     // Validate prerequisites
     if (!gContext_) {
@@ -476,9 +478,9 @@ GstreamerPlayer::configurePipelines(BS::thread_pool<BS::tp::none> &threadPool,
         LOG_ERROR("Camera pair not initialized - cannot configure pipelines");
         return;
     }
-    if (config.resolution.getWidth() <= 0 || config.resolution.getHeight() <= 0) {
+    if (stereoConfig.resolution.getWidth() <= 0 || stereoConfig.resolution.getHeight() <= 0) {
         LOG_ERROR("Invalid resolution %dx%d - cannot configure pipelines",
-                  config.resolution.getWidth(), config.resolution.getHeight());
+                  stereoConfig.resolution.getWidth(), stereoConfig.resolution.getHeight());
         return;
     }
 
@@ -550,6 +552,13 @@ GstreamerPlayer::configurePipelines(BS::thread_pool<BS::tp::none> &threadPool,
     camPair_->first.stats = new CameraStats();
     camPair_->second.stats = new CameraStats();
 
+    camPair_->first.frameWidth = stereoConfig.resolution.getWidth();
+    camPair_->first.frameHeight = stereoConfig.resolution.getHeight();
+    camPair_->second.frameWidth = stereoConfig.resolution.getWidth();
+    camPair_->second.frameHeight = stereoConfig.resolution.getHeight();
+    camPair_->first.memorySize = camPair_->first.frameWidth * camPair_->first.frameHeight * 3;
+    camPair_->second.memorySize = camPair_->second.frameWidth * camPair_->second.frameHeight * 3;
+
     auto *emptyFrameLeft = new unsigned char[camPair_->first.memorySize];
     memset(emptyFrameLeft, 0, camPair_->first.memorySize);
     camPair_->first.dataHandle = (void *) emptyFrameLeft;
@@ -558,18 +567,11 @@ GstreamerPlayer::configurePipelines(BS::thread_pool<BS::tp::none> &threadPool,
     memset(emptyFrameRight, 0, camPair_->second.memorySize);
     camPair_->second.dataHandle = (void *) emptyFrameRight;
 
-    camPair_->first.frameWidth = config.resolution.getWidth();
-    camPair_->first.frameHeight = config.resolution.getHeight();
-    camPair_->second.frameWidth = config.resolution.getWidth();
-    camPair_->second.frameHeight = config.resolution.getHeight();
-    camPair_->first.memorySize = camPair_->first.frameWidth * camPair_->first.frameHeight * 3;
-    camPair_->second.memorySize = camPair_->second.frameWidth * camPair_->second.frameHeight * 3;
-
     // Determine if we need one or two decode pipelines
-    bool singlePipeline = (config.videoMode == VideoMode::Mono || config.videoMode == VideoMode::Panoramic);
+    bool singlePipeline = false;
 
     // Create new pipelines based on the provided configuration
-    switch (config.codec) {
+    switch (stereoConfig.codec) {
         case Codec::JPEG:
             pipelineLeft_ = gst_parse_launch(jpegPipeline_.c_str(), &error);
             if (!singlePipeline) pipelineRight_ = gst_parse_launch(jpegPipeline_.c_str(), &error);
@@ -604,16 +606,16 @@ GstreamerPlayer::configurePipelines(BS::thread_pool<BS::tp::none> &threadPool,
     }
 
     // Pipeline configuration
-    std::string xDimString = fmt::format("{},{}", config.resolution.getWidth(), config.resolution.getHeight());
-    int payload = (config.codec == Codec::JPEG) ? 26 : 96;
+    std::string xDimString = fmt::format("{},{}", stereoConfig.resolution.getWidth(), stereoConfig.resolution.getHeight());
+    int payload = (stereoConfig.codec == Codec::JPEG) ? 26 : 96;
 
     // Configure left pipeline (always present)
-    configureSinglePipeline(pipelineLeft_, "left", Config::LEFT_CAMERA_PORT, config, xDimString, payload);
+    configureSinglePipeline(pipelineLeft_, "left", Config::LEFT_CAMERA_PORT, stereoConfig, xDimString, payload);
     gst_element_set_state(pipelineLeft_, GST_STATE_PLAYING);
 
     // Configure right pipeline (stereo only)
     if (!singlePipeline) {
-        configureSinglePipeline(pipelineRight_, "right", Config::RIGHT_CAMERA_PORT, config, xDimString, payload);
+        configureSinglePipeline(pipelineRight_, "right", Config::RIGHT_CAMERA_PORT, stereoConfig, xDimString, payload);
         gst_element_set_state(pipelineRight_, GST_STATE_PLAYING);
     }
 

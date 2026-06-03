@@ -25,6 +25,34 @@ namespace IdentityNames {
     constexpr std::string_view RTP_PAYLOADER = "rtppay_ident";
 }
 
+inline bool EndsWith(const std::string& value, std::string_view suffix) {
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+inline std::string NormalizeIdentityName(const std::string& identityName) {
+    if (identityName.rfind(std::string(IdentityNames::CAMERA_SRC), 0) == 0) {
+        return std::string(IdentityNames::CAMERA_SRC);
+    }
+    if (identityName.rfind(std::string(IdentityNames::VIDEO_CONVERT), 0) == 0) {
+        return std::string(IdentityNames::VIDEO_CONVERT);
+    }
+    if (identityName.rfind(std::string(IdentityNames::ENCODER), 0) == 0) {
+        return std::string(IdentityNames::ENCODER);
+    }
+    if (identityName.rfind(std::string(IdentityNames::RTP_PAYLOADER), 0) == 0) {
+        return std::string(IdentityNames::RTP_PAYLOADER);
+    }
+    return identityName;
+}
+
+inline std::string PipelineKeyForIdentity(const std::string& pipelineName,
+                                          const std::string& identityName) {
+    if (EndsWith(identityName, "_left")) return pipelineName + "_left";
+    if (EndsWith(identityName, "_right")) return pipelineName + "_right";
+    return pipelineName;
+}
+
 // IMX415 sensor + Argus capture-to-output latency. The sensor does not expose
 // per-frame capture timestamps via Argus on this L4T version, so this static
 // value is reported alongside the dynamic per-stage measurements to keep the
@@ -169,25 +197,26 @@ inline void OnIdentityHandoffCameraStreaming(GstElement* identity, GstBuffer* bu
     const uint64_t now = GetCurrentUs();
     const std::string pipelineName = identity->object.parent->name;
     const std::string identityName = identity->object.name;
+    const std::string normalizedIdentityName = NormalizeIdentityName(identityName);
 
-    auto& state = GetState(pipelineName);
+    auto& state = GetState(PipelineKeyForIdentity(pipelineName, identityName));
 
     GstClockTime pts = GST_BUFFER_PTS(buffer);
     if (pts == GST_CLOCK_TIME_NONE) return;
     uint64_t ptsKey = static_cast<uint64_t>(pts);
 
-    if (identityName == IdentityNames::CAMERA_SRC) {
+    if (normalizedIdentityName == IdentityNames::CAMERA_SRC) {
         // Static sensor + Argus latency contribution (unchanged from pre-patch).
         state.cameraFrameDuration = SENSOR_STATIC_LATENCY_US;
         state.camsrcPtsMap.store(ptsKey, now);
     }
-    else if (identityName == IdentityNames::VIDEO_CONVERT) {
+    else if (normalizedIdentityName == IdentityNames::VIDEO_CONVERT) {
         state.vidconvPtsMap.store(ptsKey, now);
     }
-    else if (identityName == IdentityNames::ENCODER) {
+    else if (normalizedIdentityName == IdentityNames::ENCODER) {
         state.encPtsMap.store(ptsKey, now);
     }
-    else if (identityName == IdentityNames::RTP_PAYLOADER) {
+    else if (normalizedIdentityName == IdentityNames::RTP_PAYLOADER) {
         // Dedup: same pts means subsequent RTP packet of the same frame — skip.
         if (ptsKey == state.lastEmbeddedPts) return;
 

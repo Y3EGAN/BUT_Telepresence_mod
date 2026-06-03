@@ -48,7 +48,7 @@ void StateStorage::SaveAppState(const AppState &appState) {
         SaveKeyValuePair(editor, putString, "encoding_quality", appState.streamingConfig.encodingQuality);
         SaveKeyValuePair(editor, putString, "bitrate", appState.streamingConfig.bitrate);
         SaveKeyValuePair(editor, putString, "resolution", appState.streamingConfig.resolution.getLabel());
-        SaveKeyValuePair(editor, putString, "video_mode", static_cast<int>(appState.streamingConfig.videoMode));
+        SaveKeyValuePair(editor, putString, "video_mode", static_cast<int>(VideoMode::Stereo));
         SaveKeyValuePair(editor, putString, "fps", appState.streamingConfig.fps);
 
         SaveKeyValuePair(editor, putString, "aspect_ratio_mode", static_cast<int>(appState.aspectRatioMode));
@@ -110,7 +110,7 @@ void StateStorage::LoadAppState(AppState& appState) {
         appState.streamingConfig.encodingQuality = std::stoi(LoadValue(sharedPreferences, getString, "encoding_quality"));
         appState.streamingConfig.bitrate = std::stoi(LoadValue(sharedPreferences, getString, "bitrate"));
         appState.streamingConfig.resolution = CameraResolution::fromLabel(LoadValue(sharedPreferences, getString, "resolution"));
-        appState.streamingConfig.videoMode = VideoMode(std::stoi(LoadValue(sharedPreferences, getString, "video_mode")));
+        appState.streamingConfig.videoMode = VideoMode::Stereo;
         appState.streamingConfig.fps = std::stoi(LoadValue(sharedPreferences, getString, "fps"));
 
         appState.aspectRatioMode = static_cast<AspectRatioMode>(std::stoi(LoadValue(sharedPreferences, getString, "aspect_ratio_mode")));
@@ -122,6 +122,8 @@ void StateStorage::LoadAppState(AppState& appState) {
     } catch(const std::exception& e) {
         // Parse failure: leave appState as the caller's default-constructed state.
     }
+
+    appState.streamingConfig.videoMode = VideoMode::Stereo;
 
     env_->DeleteLocalRef(sharedPreferences);
     env_->DeleteLocalRef(prefsClass);

@@ -64,10 +64,11 @@ TelepresenceProgram::TelepresenceProgram(struct android_app *app) {
 
     viewsurfaces_ = openxr_create_swapchains(&openxr_instance_, &openxr_system_id_, &openxr_session_);
 
+    appState_->streamingConfig.videoMode = VideoMode::Stereo;
+
     ntpTimer_ = std::make_unique<NtpTimer>(IpToString(appState_->streamingConfig.jetson_ip), "195.113.144.201");
     ntpTimer_->StartAutoSync();
     gstreamerPlayer_ = std::make_unique<GstreamerPlayer>(&appState_->cameraStreamingStates, ntpTimer_.get());
-    rosNetworkGatewayClient_ = std::make_unique<RosNetworkGatewayClient>();
 
     appState_->systemInfo.openXrRuntime = openxr_get_runtime_name(&openxr_instance_);
     appState_->systemInfo.openXrSystem = openxr_get_system_name(&openxr_instance_, &openxr_system_id_);
@@ -75,9 +76,7 @@ TelepresenceProgram::TelepresenceProgram(struct android_app *app) {
     appState_->systemInfo.openGlVendor = glGetString(GL_VENDOR);
     appState_->systemInfo.openGlRenderer = glGetString(GL_RENDERER);
 
-    InitializeActions();
     InitializeStreaming();
-    BuildSettings();
 }
 
 TelepresenceProgram::~TelepresenceProgram() {
@@ -110,9 +109,6 @@ void TelepresenceProgram::UpdateFrame() {
         }
     }
 
-    PollActions();
-    SendControllerDatagram();
-
     RenderFrame();
 }
 
@@ -125,8 +121,6 @@ void TelepresenceProgram::RenderFrame() {
 
     XrTime display_time;
     openxr_begin_frame(&openxr_session_, &display_time);
-
-    PollPoses(display_time);
 
     std::vector<XrCompositionLayerBaseHeader *> layers;
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
@@ -164,35 +158,6 @@ bool TelepresenceProgram::RenderLayer(XrTime displayTime,
 
     layerViews.resize(viewCount);
 
-    XrSpaceLocation spaceLocation{XR_TYPE_SPACE_LOCATION};
-
-    // Query the HMD pose at the over-predicted time for the robot-side pan-tilt command.
-    // This is intentionally ahead of the OpenXR predicted display time to compensate for
-    // the uplink and servo delay on the robot. The rendered view matrices above use the
-    // unmodified predictedDisplayTime so OpenXR time warp behaves canonically.
-    XrTime robotTargetTime = displayTime + (XrTime) (appState_->headMovementPredictionMs * 1e6);
-    auto res = xrLocateSpace(reference_spaces_[1], app_reference_space_, robotTargetTime,
-                             &spaceLocation);
-    CHECK_XRRESULT(res, "xrLocateSpace")
-    if (XR_UNQUALIFIED_SUCCESS(res)) {
-        if ((spaceLocation.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
-            (spaceLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
-
-            userState_.hmdPose = spaceLocation.pose;
-        }
-    } else {
-        LOG_INFO("Unable to locate a visualized reference space in app space: %d", res);
-    }
-
-    Quad quad{};
-    quad.Pose.position = {0.0f, 0.0f, 0.0f};
-    quad.Pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
-    if (appState_->aspectRatioMode == AspectRatioMode::FullFOV) {
-        quad.Scale = {3.56f, 3.56f / appState_->streamingConfig.resolution.getAspectRatio(), 0.0f};
-    } else {
-        quad.Scale = {3.56f * appState_->streamingConfig.resolution.getAspectRatio(), 3.56f, 0.0f};
-    }
-
     for (uint32_t i = 0; i < viewCount; i++) {
         XrSwapchainSubImage subImg;
         render_target_t rtarget;
@@ -206,13 +171,6 @@ bool TelepresenceProgram::RenderLayer(XrTime displayTime,
 
         CameraFrame *imageHandle = i == 0 ? &appState_->cameraStreamingStates.second
                                           : &appState_->cameraStreamingStates.first;
-
-        HandleControllers();
-
-        const auto vm = appState_->streamingConfig.videoMode;
-        if (vm == VideoMode::Mono || vm == VideoMode::Panoramic) {
-            imageHandle = &appState_->cameraStreamingStates.first;
-        }
 
         // Measure presentation latency only on the first render after a NEW camera frame.
         // Without this guard, repeated renders of the same frame produce increasing
@@ -246,7 +204,7 @@ bool TelepresenceProgram::RenderLayer(XrTime displayTime,
             }
         }
 
-        render_scene(layerViews[i], rtarget, quad, appState_, imageHandle, renderGui_, settings_);
+        render_scene(layerViews[i], rtarget, imageHandle);
 
         openxr_release_viewsurface(viewsurfaces_[i]);
     }
@@ -260,10 +218,11 @@ bool TelepresenceProgram::RenderLayer(XrTime displayTime,
     return true;
 }
 
+#if 0
 /**
- * Set up OpenXR input actions for all controller buttons, thumbsticks,
- * triggers, and grips. Binds to both the simple_controller and
- * oculus/touch_controller interaction profiles.
+ * Telepresence controller, GUI, and robot-control handlers disabled for the
+ * Quest-native stereo viewer. Kept here temporarily for reference while the
+ * app is reduced to direct per-eye video presentation.
  */
 void TelepresenceProgram::InitializeActions() {
     input_.actionSet = openxr_create_actionset(&openxr_instance_, "gameplay", "Gameplay", 0);
@@ -659,6 +618,7 @@ void TelepresenceProgram::SendControllerDatagram() {
         }
     }
 }
+#endif
 
 /**
  * Start the camera stream via REST API, then configure GStreamer pipelines.
@@ -666,6 +626,7 @@ void TelepresenceProgram::SendControllerDatagram() {
  * wait for data) so the app can recover if the server comes online later.
  */
 void TelepresenceProgram::InitializeStreaming() {
+    appState_->streamingConfig.videoMode = VideoMode::Stereo;
     restClient_ = std::make_unique<RestClient>(appState_->streamingConfig);
     appState_->connectionState.cameraServer = ConnectionStatus::Connecting;
     appState_->cameraServerStatus = "Connecting...";
@@ -694,6 +655,7 @@ void TelepresenceProgram::InitializeStreaming() {
     gstreamerPlayer_->configurePipelines(gstreamerThreadPool_, appState_->streamingConfig);
 }
 
+#if 0
 /**
  * Build the data-driven GUI settings table.
  *
@@ -1052,3 +1014,4 @@ void TelepresenceProgram::HandleControllers() {
         appState_->guiPanel.grabbing = false;
     }
 }
+#endif

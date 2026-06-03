@@ -43,15 +43,6 @@ public:
     void UpdateFrame();
 
 private:
-    /** Set up OpenXR input actions and controller bindings. */
-    void InitializeActions();
-
-    /** Read current controller and button state from OpenXR. */
-    void PollActions();
-
-    /** Retrieve HMD and controller poses for the predicted display time. */
-    void PollPoses(XrTime predictedDisplayTime);
-
     /** Begin an OpenXR frame, render, and submit it. */
     void RenderFrame();
 
@@ -59,17 +50,8 @@ private:
     bool RenderLayer(XrTime displayTime, std::vector<XrCompositionLayerProjectionView> &layerViews,
                      XrCompositionLayerProjection &layer);
 
-    /** Send head pose and robot control data over UDP. */
-    void SendControllerDatagram();
-
     /** Start the camera stream via REST API and configure GStreamer pipelines. */
     void InitializeStreaming();
-
-    /** Process VR controller input for GUI navigation and robot control. */
-    void HandleControllers();
-
-    /** Populate the data-driven settings_ table with GUI entries. */
-    void BuildSettings();
 
     /* --- OpenXR handles --- */
     XrInstance openxr_instance_ = XR_NULL_HANDLE;
@@ -81,15 +63,6 @@ private:
     std::vector<XrSpace> reference_spaces_;
     XrSpace app_reference_space_;
 
-    /* --- Input state --- */
-    InputState input_;
-    UserState userState_;
-
-    /* --- Runtime flags --- */
-    bool renderGui_ = true;              /* toggle with left thumbstick press */
-    bool controlLockMovement_ = false;   /* debounce lock for right thumbstick press */
-    bool controlLockGui_ = false;        /* debounce lock for left thumbstick press */
-
     /* --- Thread pools --- */
     BS::thread_pool<BS::tp::none> gstreamerThreadPool_{1};  /* GStreamer pipeline ops */
     BS::thread_pool<BS::tp::none> threadPool_{3};           /* async network ops */
@@ -98,8 +71,6 @@ private:
     std::unique_ptr<GstreamerPlayer> gstreamerPlayer_;
     std::unique_ptr<RestClient> restClient_;
     std::unique_ptr<NtpTimer> ntpTimer_;
-    std::unique_ptr<RosNetworkGatewayClient> rosNetworkGatewayClient_;
-    std::unique_ptr<RobotControlSender> robotControlSender_;
     std::unique_ptr<StateStorage> stateStorage_;
 
     /* --- Frame timing --- */
@@ -108,6 +79,4 @@ private:
     /* --- Shared application state --- */
     std::shared_ptr<AppState> appState_{};
 
-    /* --- Data-driven GUI settings table --- */
-    std::vector<GuiSetting> settings_;
 };

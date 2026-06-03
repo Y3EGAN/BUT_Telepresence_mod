@@ -1,39 +1,27 @@
 /**
  * render_scene.cpp - Scene rendering implementation
  *
- * Sets up OpenGL ES shaders (2D texture, OES texture, solid color GUI),
- * geometry buffers, and the settings GUI render target. The main render
- * function computes the view-projection matrix and draws the camera image
- * plane followed by the ImGui overlay.
+ * Sets up OpenGL ES shaders and geometry for the Quest-native stereo viewer.
+ * The main render function blits the decoded camera texture directly into the
+ * current eye swapchain image; it does not place the image on a world-space
+ * plane or render any navigable VR scene.
  */
 #include "pch.h"
 #include <GLES3/gl3.h>
 #include "util_shader.h"
 #include "geometry.h"
-#include "linear.h"
-#include <random>
 #include <GLES2/gl2ext.h>
-#include "render_imgui.h"
-#include "util_render_target.h"
-#include "render_texplate.h"
 
 #include "render_scene.h"
 #include "log.h"
 
 static const std::array<float, 4> CLEAR_COLOR{0.02f, 0.02f, 0.02f, 1.0f};
 
-static const int SETTINGS_GUI_WIDTH = GuiPanelState::PIXEL_WIDTH;
-static const int SETTINGS_GUI_HEIGHT = GuiPanelState::PIXEL_HEIGHT;
-
-
 static GLuint cubeVertexBuffer{0}, cubeIndexBuffer{0}, vertexArrayObject{0},
         vertexAttribCoords{0}, vertexAttribTexCoords{0}, texture2D{0};
 
 static shader_obj_t image_shader_object_2d;
 static shader_obj_t image_shader_object_oes;
-static shader_obj_t gui_shader_object;
-
-static render_target_t settings_gui_render_target;
 
 static const char *ImageVertexShaderGlsl = R"_(#version 320 es
 
@@ -42,10 +30,8 @@ static const char *ImageVertexShaderGlsl = R"_(#version 320 es
 
     out lowp vec2 v_TexCoord;
 
-    uniform mat4 u_ModelViewProjection;
-
     void main() {
-       gl_Position = u_ModelViewProjection * vec4(position, 1.0);
+       gl_Position = vec4(position.xy * 2.0, 0.0, 1.0);
        v_TexCoord = texCoord;
     }
     )_";
@@ -173,12 +159,7 @@ void init_scene(const int textureWidth, const int textureHeight, bool reinit) {
     generate_shader(&image_shader_object_2d, ImageVertexShaderGlsl, ImageFragmentShaderGlsl);
     // OES shader (HW decoder giving GL_TEXTURE_EXTERNAL_OES)
     generate_shader(&image_shader_object_oes, ImageVertexShaderGlsl, ImageFragmentShaderOES);
-    generate_shader(&gui_shader_object, GuiVertexShaderGlsl, GuiFragmentShaderGlsl);
     init_image_plane(textureWidth, textureHeight);
-    init_imgui();
-    init_texplate();
-
-    create_render_target(&settings_gui_render_target, SETTINGS_GUI_WIDTH, SETTINGS_GUI_HEIGHT);
 }
 
 void init_image_plane(const int textureWidth, const int textureHeight) {
@@ -217,13 +198,8 @@ void init_image_plane(const int textureWidth, const int textureHeight) {
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-static void draw_controller_ray(const XrMatrix4x4f &vp, const std::shared_ptr<AppState> &appState);
-
 void render_scene(const XrCompositionLayerProjectionView &layerView,
-                  render_target_t &rtarget, const Quad &quad,
-                  const std::shared_ptr<AppState> &appState,
-                  const CameraFrame *cameraFrame, bool drawSettingsGui,
-                  const std::vector<GuiSetting> &settings) {
+                  render_target_t &rtarget, const CameraFrame *cameraFrame) {
 
     glBindFramebuffer(GL_FRAMEBUFFER, rtarget.fbo_id);
     glViewport(
@@ -235,8 +211,9 @@ void render_scene(const XrCompositionLayerProjectionView &layerView,
 
     glFrontFace(GL_CW);
     glCullFace(GL_BACK);
-    glEnable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
 
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rtarget.texc_id, 0);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, rtarget.texz_id, 0);
@@ -245,26 +222,13 @@ void render_scene(const XrCompositionLayerProjectionView &layerView,
     glClearDepthf(1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 
-    const auto &pose = layerView.pose;
-    XrMatrix4x4f proj;
-    XrMatrix4x4f_CreateProjectionFov(&proj, layerView.fov, 0.05f, 100.0f);
-    XrMatrix4x4f toView;
-    XrVector3f scale{1.f, 1.f, 1.f};
-    XrMatrix4x4f_CreateTranslationRotationScale(&toView, &pose.position, &pose.orientation, &scale);
-    XrMatrix4x4f view;
-    XrMatrix4x4f_InvertRigidBody(&view, &toView);
-    XrMatrix4x4f vp;
-    XrMatrix4x4f_Multiply(&vp, &proj, &view);
-
-    draw_image_plane(vp, quad, cameraFrame);
-    draw_imgui(vp, appState, drawSettingsGui, settings);
-    draw_controller_ray(vp, appState);
+    draw_image_fullscreen(cameraFrame);
 
     glUseProgram(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-int draw_image_plane(const XrMatrix4x4f &vp, const Quad &quad, const CameraFrame *cameraFrame) {
+int draw_image_fullscreen(const CameraFrame *cameraFrame) {
 
     if(!cameraFrame) { return 0; }
 
@@ -307,13 +271,6 @@ int draw_image_plane(const XrMatrix4x4f &vp, const Quad &quad, const CameraFrame
     glUseProgram(shader->program);
     glBindVertexArray(vertexArrayObject);
 
-    auto pos = XrVector3f{quad.Pose.position.x, quad.Pose.position.y, quad.Pose.position.z};
-    XrMatrix4x4f model;
-    XrMatrix4x4f_CreateTranslationRotationScale(&model, &pos, &quad.Pose.orientation, &quad.Scale);
-    XrMatrix4x4f mvp;
-    XrMatrix4x4f_Multiply(&mvp, &vp, &model);
-    glUniformMatrix4fv(static_cast<GLint>(shader->loc_mvp), 1, GL_FALSE,reinterpret_cast<const GLfloat *>(&mvp));
-
     glActiveTexture(GL_TEXTURE0);
 
     if(hasGl) {
@@ -334,89 +291,6 @@ int draw_image_plane(const XrMatrix4x4f &vp, const Quad &quad, const CameraFrame
     // fully consumed before GstGL can overwrite anything. ~1 ms cost per
     // eye render, but eliminates the residual race window inside the driver.
     glFinish();
-
-    return 0;
-}
-
-static void
-draw_controller_ray(const XrMatrix4x4f &vp, const std::shared_ptr<AppState> &appState) {
-    const auto &panel = appState->guiPanel;
-    if (!panel.rayActive) return;
-
-    static GLint colorLoc = -2;
-    if (colorLoc == -2) {
-        colorLoc = glGetAttribLocation(gui_shader_object.program, "color");
-    }
-    if (colorLoc < 0) return;
-
-    glUseProgram(gui_shader_object.program);
-    glUniformMatrix4fv(gui_shader_object.loc_mvp, 1, GL_FALSE, (const GLfloat *) &vp);
-
-    float vertices[] = {
-            panel.rayOrigin.x, panel.rayOrigin.y, panel.rayOrigin.z,
-            panel.rayEnd.x, panel.rayEnd.y, panel.rayEnd.z
-    };
-
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-
-    glEnableVertexAttribArray(gui_shader_object.loc_position);
-    glVertexAttribPointer(gui_shader_object.loc_position, 3, GL_FLOAT, GL_FALSE, 0, vertices);
-
-    // Constant color: green when hitting panel, dim white otherwise
-    glDisableVertexAttribArray(colorLoc);
-    if (panel.rayHitting || panel.grabbing) {
-        glVertexAttrib4f(colorLoc, 0.0f, 1.0f, 0.0f, 0.8f);
-    } else {
-        glVertexAttrib4f(colorLoc, 1.0f, 1.0f, 1.0f, 0.3f);
-    }
-
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glLineWidth(2.0f);
-    glDrawArrays(GL_LINES, 0, 2);
-    glDisable(GL_BLEND);
-
-    glDisableVertexAttribArray(gui_shader_object.loc_position);
-}
-
-int
-draw_imgui(const XrMatrix4x4f &vp, const std::shared_ptr<AppState> &appState,
-           bool drawSettingsGui, const std::vector<GuiSetting> &settings) {
-
-    /* save current FBO */
-    render_target_t rtarget0{};
-    get_render_target(&rtarget0);
-
-    /* render to settings UIPlane-FBO */
-    if (drawSettingsGui) {
-        set_render_target(&settings_gui_render_target);
-        glClearColor(1.0f, 0.0f, 1.0f, 0.8f);
-        glClear(GL_COLOR_BUFFER_BIT);
-
-        {
-            invoke_imgui_settings(SETTINGS_GUI_WIDTH, SETTINGS_GUI_HEIGHT, appState, settings);
-        }
-
-        /* restore FBO */
-        set_render_target(&rtarget0);
-
-        glEnable(GL_DEPTH_TEST);
-
-        {
-            XrMatrix4x4f matT;
-            float win_h = appState->guiPanel.height;
-            float win_w = appState->guiPanel.getWorldWidth();
-            XrVector3f translation = appState->guiPanel.position;
-            XrQuaternionf rotation{0.0f, 0.0f, 0.0f, 1.0f};
-            XrVector3f scale{win_w, win_h, 1.0f};
-            XrMatrix4x4f_CreateTranslationRotationScale(&matT, &translation, &rotation, &scale);
-
-            XrMatrix4x4f matPVM;
-            XrMatrix4x4f_Multiply(&matPVM, &vp, &matT);
-            draw_tex_plate(settings_gui_render_target.texc_id, matPVM);
-        }
-    }
 
     return 0;
 }

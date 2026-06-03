@@ -4,6 +4,9 @@
 #pragma once
 
 #include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 
 enum Codec {
     JPEG, VP8, VP9, H264, H265
@@ -24,6 +27,71 @@ struct StreamingConfig {
     VideoMode videoMode{};
     int fps{};
 };
+
+inline int GetZedResolutionValue(const StreamingConfig &streamingConfig) {
+    const int w = streamingConfig.horizontalResolution;
+    const int h = streamingConfig.verticalResolution;
+    if (w >= 2208 || h >= 1242) return 0;  // HD2K
+    if (w >= 1920 && h >= 1200) return 2;  // HD1200
+    if (w >= 1920 || h >= 1080) return 1;  // HD1080
+    if (w >= 1280 || h >= 720) return 3;   // HD720
+    if (w >= 960 || h >= 600) return 4;    // SVGA
+    return 5;                              // VGA
+}
+
+inline void AppendZedEncodedBranch(std::ostringstream &oss, const StreamingConfig &streamingConfig,
+                                   const char *demuxPad, const char *suffix, int port) {
+    oss << "demux." << demuxPad
+        << " ! queue max-size-buffers=1 leaky=downstream"
+        << " ! identity name=camsrc_ident_" << suffix
+        << " ! nvvidconv"
+        << " ! video/x-raw(memory:NVMM),width=(int)" << streamingConfig.horizontalResolution
+        << ",height=(int)" << streamingConfig.verticalResolution
+        << ",framerate=(fraction)" << streamingConfig.fps << "/1,format=(string)NV12"
+        << " ! identity name=vidconv_ident_" << suffix;
+
+    switch (streamingConfig.codec) {
+        case Codec::JPEG:
+            oss << " ! nvjpegenc name=encoder_" << suffix
+                << " quality=" << streamingConfig.encodingQuality << " idct-method=ifast"
+                << " ! identity name=enc_ident_" << suffix
+                << " ! rtpjpegpay mtu=1300"
+                << " ! identity name=rtppay_ident_" << suffix;
+            break;
+        case Codec::H264:
+            oss << " ! nvv4l2h264enc name=encoder_" << suffix
+                << " insert-sps-pps=1 iframeinterval=10 bitrate=" << streamingConfig.bitrate
+                << " preset-level=1"
+                << " ! identity name=enc_ident_" << suffix
+                << " ! rtph264pay mtu=1300 config-interval=1 pt=96"
+                << " ! identity name=rtppay_ident_" << suffix;
+            break;
+        case Codec::H265:
+            oss << " ! nvv4l2h265enc name=encoder_" << suffix
+                << " insert-sps-pps=1 iframeinterval=10 bitrate=" << streamingConfig.bitrate
+                << " preset-level=1"
+                << " ! identity name=enc_ident_" << suffix
+                << " ! rtph265pay mtu=1300 config-interval=1 pt=96"
+                << " ! identity name=rtppay_ident_" << suffix;
+            break;
+        default:
+            throw std::runtime_error("Unsupported codec for ZED stereo pipeline");
+    }
+
+    oss << " ! udpsink host=" << streamingConfig.ip << " sync=false port=" << port << " ";
+}
+
+inline std::ostringstream GetZedStereoStreamingPipeline(const StreamingConfig &streamingConfig) {
+    std::ostringstream oss;
+    oss << "zedsrc name=zed_src camera-resolution=" << GetZedResolutionValue(streamingConfig)
+        << " camera-fps=" << streamingConfig.fps
+        << " stream-type=2"
+        << " ! zeddemux is-depth=false is-mono=false name=demux ";
+
+    AppendZedEncodedBranch(oss, streamingConfig, "src_left", "left", streamingConfig.portLeft);
+    AppendZedEncodedBranch(oss, streamingConfig, "src_aux", "right", streamingConfig.portRight);
+    return oss;
+}
 
 inline std::ostringstream GetJpegStreamingPipeline(const StreamingConfig &streamingConfig, int sensorId) {
     int port = sensorId == 0 ? streamingConfig.portLeft : streamingConfig.portRight;

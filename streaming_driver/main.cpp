@@ -206,6 +206,189 @@ bool UpdatePipelineProperties(GstElement *pipeline, const StreamingConfig &newCf
     return success;
 }
 
+void ConnectIdentityIfPresent(GstElement *pipeline, const std::string &name) {
+    GstElement *identity = gst_bin_get_by_name(GST_BIN(pipeline), name.c_str());
+    if (identity) {
+        g_signal_connect(identity, "handoff", G_CALLBACK(OnIdentityHandoffCameraStreaming), nullptr);
+        gst_object_unref(identity);
+    } else {
+        std::cerr << "Warning: missing identity element " << name << "\n";
+    }
+}
+
+GstElement *BuildZedStereoPipeline(const StreamingConfig &streamingConfig) {
+    SetSensorStaticLatencyForFps(streamingConfig.fps);
+
+    std::ostringstream oss = GetZedStereoStreamingPipeline(streamingConfig);
+    const std::string pipelineStr = oss.str();
+
+    std::cout << "=== Building ZED Stereo Pipeline ===\n";
+    std::cout << pipelineStr << "\n";
+    std::cout << "=== End Pipeline ===\n";
+
+    GstElement *pipeline = gst_parse_launch(pipelineStr.c_str(), nullptr);
+    if (!pipeline) {
+        throw std::runtime_error("Failed to build ZED stereo pipeline");
+    }
+    gst_element_set_name(pipeline, "pipeline_zed_stereo");
+
+    for (const auto &suffix : {"left", "right"}) {
+        ConnectIdentityIfPresent(pipeline, std::string("camsrc_ident_") + suffix);
+        ConnectIdentityIfPresent(pipeline, std::string("vidconv_ident_") + suffix);
+        ConnectIdentityIfPresent(pipeline, std::string("enc_ident_") + suffix);
+        ConnectIdentityIfPresent(pipeline, std::string("rtppay_ident_") + suffix);
+    }
+
+    return pipeline;
+}
+
+bool UpdateZedPipelineProperties(GstElement *pipeline, const StreamingConfig &newCfg) {
+    if (!pipeline) {
+        std::cerr << "Cannot update ZED properties - pipeline is null\n";
+        return false;
+    }
+
+    bool success = true;
+    for (const auto &suffix : {"left", "right"}) {
+        std::string encoderName = std::string("encoder_") + suffix;
+        GstElement *encoder = gst_bin_get_by_name(GST_BIN(pipeline), encoderName.c_str());
+        if (!encoder) {
+            std::cerr << "Failed to find " << encoderName << "\n";
+            success = false;
+            continue;
+        }
+
+        switch (newCfg.codec) {
+            case Codec::JPEG:
+                g_object_set(encoder, "quality", newCfg.encodingQuality, nullptr);
+                break;
+            case Codec::H264:
+            case Codec::H265:
+                g_object_set(encoder, "bitrate", newCfg.bitrate, nullptr);
+                break;
+            default:
+                std::cerr << "Unsupported codec for dynamic update\n";
+                success = false;
+                break;
+        }
+        gst_object_unref(encoder);
+    }
+
+    return success;
+}
+
+void RunZedStereoStreamingPipeline() {
+    uint64_t seen_version = 0;
+    int consecutive_failures = 0;
+    const int MAX_CONSECUTIVE_FAILURES = 5;
+
+    while (!stop_requested.load()) {
+        StreamingConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mutex);
+            cfg = desired_cfg;
+            cfg.videoMode = VideoMode::STEREO;
+            seen_version = cfg_version.load(std::memory_order_relaxed);
+            if (seen_version == 0) continue;
+        }
+
+        if (consecutive_failures >= MAX_CONSECUTIVE_FAILURES) {
+            std::cerr << "ZED pipeline failed " << consecutive_failures
+                      << " times. Sleeping for 10s. Send a config update to retry.\n";
+            std::this_thread::sleep_for(std::chrono::seconds(10));
+            uint64_t current_version = cfg_version.load(std::memory_order_relaxed);
+            if (current_version != seen_version) {
+                consecutive_failures = 0;
+            }
+            continue;
+        }
+
+        GstElement *pipeline = nullptr;
+        try {
+            pipeline = BuildZedStereoPipeline(cfg);
+        } catch (const std::exception &e) {
+            std::cerr << "ZED build failed: " << e.what() << "\n";
+            consecutive_failures++;
+            int backoff_ms = consecutive_failures < MAX_CONSECUTIVE_FAILURES ?
+                             (200 * (1 << (consecutive_failures - 1))) : 10000;
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(pipelines_mutex);
+            pipelines[0] = pipeline;
+            pipelines[1] = nullptr;
+        }
+
+        if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+            std::cerr << "Unable to set ZED stereo pipeline PLAYING\n";
+            StopPipeline(pipeline);
+            consecutive_failures++;
+            continue;
+        }
+
+        consecutive_failures = 0;
+        current_configs[0] = cfg;
+        current_configs[1] = cfg;
+
+        GstBus *bus = gst_element_get_bus(pipeline);
+        bool rebuild = false;
+        bool error_during_streaming = false;
+
+        while (!stop_requested.load() && !rebuild) {
+            GstMessage *msg = gst_bus_timed_pop_filtered(
+                bus,
+                100 * GST_MSECOND,
+                (GstMessageType) (GST_MESSAGE_ERROR | GST_MESSAGE_EOS)
+            );
+
+            if (msg) {
+                std::cerr << "ZED stereo pipeline received error/EOS during streaming\n";
+                gst_message_unref(msg);
+                rebuild = true;
+                error_during_streaming = true;
+            }
+
+            uint64_t current_version = cfg_version.load(std::memory_order_relaxed);
+            if (current_version != seen_version) {
+                StreamingConfig new_cfg;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mutex);
+                    new_cfg = desired_cfg;
+                    new_cfg.videoMode = VideoMode::STEREO;
+                    seen_version = current_version;
+                }
+
+                if (CanUpdateDynamically(cfg, new_cfg)) {
+                    if (UpdateZedPipelineProperties(pipeline, new_cfg)) {
+                        cfg = new_cfg;
+                        current_configs[0] = new_cfg;
+                        current_configs[1] = new_cfg;
+                    } else {
+                        rebuild = true;
+                    }
+                } else {
+                    rebuild = true;
+                }
+            }
+        }
+
+        gst_object_unref(bus);
+        StopPipeline(pipeline);
+        {
+            std::lock_guard<std::mutex> lock(pipelines_mutex);
+            pipelines[0] = nullptr;
+            pipelines[1] = nullptr;
+        }
+
+        if (rebuild && !stop_requested.load()) {
+            if (error_during_streaming) consecutive_failures++;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+}
+
 void RunCameraStreamingPipelineDynamic(int sensorId) {
     // Stagger camera initialization to avoid Argus contention on startup
     if (sensorId == 1) {
@@ -746,16 +929,7 @@ int RunCameraStreaming() {
         initial_cfg = desired_cfg;
     }
 
-    if (initial_cfg.videoMode == VideoMode::PANORAMIC) {
-        std::thread camSelectThread(CameraSelectListener);
-        RunPanoramicPipeline();
-        camSelectThread.join();
-    } else {
-        std::thread t0(RunCameraStreamingPipelineDynamic, 0);
-        std::thread t1(RunCameraStreamingPipelineDynamic, 1);
-        t0.join();
-        t1.join();
-    }
+    RunZedStereoStreamingPipeline();
 
     return 0;
 }
@@ -786,7 +960,7 @@ StreamingConfig ConfigFromJson(const json &c) {
     out.bitrate = c.at("bitrate").get<int>();
     out.horizontalResolution = c.at("horizontalResolution").get<int>();
     out.verticalResolution = c.at("verticalResolution").get<int>();
-    out.videoMode = GetVideoModeFromString(c.at("videoMode").get<std::string>());
+    out.videoMode = VideoMode::STEREO;
     out.fps = c.at("fps").get<int>();
     return out;
 }

@@ -32,7 +32,7 @@ int RestClient::StartStream() {
                {"port_left",        config_.portLeft},
                {"port_right",       config_.portRight},
                {"resolution",       {{"height", config_.resolution.getHeight()}, {"width", config_.resolution.getWidth()}}},
-               {"video_mode",       VideoModeToApiString(config_.videoMode)}};
+               {"video_mode",       "stereo"}};
     std::string req = j.dump();
 
     auto client = makeClient();
@@ -77,7 +77,7 @@ int RestClient::UpdateStreamingConfig(const StreamingConfig &config) {
                            {"port_left",        config.portLeft},
                            {"port_right",       config.portRight},
                            {"resolution",       {{"height", config.resolution.getHeight()}, {"width", config.resolution.getWidth()}}},
-                           {"video_mode",       VideoModeToApiString(config.videoMode)}}.dump();
+                           {"video_mode",       "stereo"}}.dump();
     auto client = makeClient();
     auto res = client->Put("/api/v1/stream/update", req, "application/json");
     if (!res) {
@@ -90,5 +90,6 @@ int RestClient::UpdateStreamingConfig(const StreamingConfig &config) {
     }
     LOG_INFO("RestClient: Config updated successfully");
     config_ = config;
+    config_.videoMode = VideoMode::Stereo;
     return 0;
 }
